@@ -1,0 +1,221 @@
+```{r}
+#datahub berkeley
+rm(list=ls())
+library(cowplot)
+library(tidyverse)
+library(ggplot2)
+library(mgcv)
+library(grf)
+library(MatchIt)
+library(marginaleffects)
+library(arrow)
+
+current_path = dirname(rstudioapi::getSourceEditorContext()$path)
+setwd(current_path)
+
+source('GAM.R')
+source('Covariates.R')
+
+data_df_tmp <- readRDS('tmp_data_df.rds')
+```
+
+check data first
+
+```{r}
+length(unique(data_df_tmp$tile_field_ID))
+```
+```{r}
+set.seed(123)
+m <- 2e3 ##number of random field
+
+selected_tile <- sample(row.names(table(data_df_tmp$tile_field_ID)), m)
+data_df <- data_df_tmp[data_df_tmp$tile_field_ID %in% selected_tile,]
+data_df$ftile_field_ID <- as.factor(data_df$tile_field_ID)
+dim(data_df)
+```
+Q1: Histogram across spatial points (subsampled, say 1000-5000 at random) of the local average treatment effect (LATE), separately for each year. This will answer how much variation there is across space in the treatment effect, and whether the amount of variation across space changes across years. We've seen maps, but these are hard to read.
+
+```{r}
+n_year <- length(unique(data_df$year))
+
+#pdf("/plot/histogram.pdf", width = 7, height = 5)  
+par(mfrow = c(3, 5))
+for (j in 1:n_year){
+  
+  year_tmp <- j + 2007
+  
+  data_df_fyear <- data_df %>% filter(year == year_tmp)
+  
+  hist(data_df_fyear$ATE, breaks = 30, main = '', xlab = year_tmp)
+}
+par(mfrow = c(1,1))
+#dev.off()
+```
+Q2: Histogram across spatial points (subsampled, ditto) of the time-averaged local treatment effect. This will answer how much variation there is across space in persistent (time-averaged) treatment effect.
+For me (Tim) this would be related to high priority questions to answer: Are there regions with consistently negative or positive effects of rotation? Are there clear drivers of these spatial patterns? 
+
+```{r}
+#I think this part is highly related to the ATE reported in that particular field, so next question
+df1 <- aggregate(ATE ~ tile_field_ID, data = data_df, FUN = mean)
+df2 <- aggregate(ATE ~ tile_field_ID, data = data_df, FUN = length)
+
+data_tmp <- merge(df1, df2, by = 'tile_field_ID')
+colnames(data_tmp)[2:3] <- c('ATE_mean_by_time', 'count')
+
+par(mfrow = c(1,2))
+hist(data_tmp$ATE_mean_by_time, breaks = 30)
+sd(data_tmp$ATE_mean_by_time)
+
+num_count <- 12
+hist(data_tmp[data_tmp$count > num_count, 2], breaks = 30)
+sd(data_tmp[data_tmp$count > num_count, 2])
+```
+
+To make a basic quantification of variation across space vs variation across time:
+summary(anova(lm(LTE ~ LOC + YR)))
+summary(anova(lm(LTE ~ LOC * YR))) # this might not work due to lack of full cross
+In these equations: LTE is a local treatment effect, LOC is a factor for location (say 1:1000 for 1000 random locations), and YR is a factor for year. The idea is to give a basic ANOVA separation of variation in space vs time as two factors.
+
+```{r}
+Anova_report <- anova(lm(ATE ~ ftile_field_ID + fyear, data = data_df))
+summary(Anova_report)
+```
+```{r}
+# Anova_report2 <- anova(lm(ATE ~ ftile_field_ID * fyear, data = data_df))
+# summary(Anova_report2)
+```
+
+Q4: At a sample of points in space, at each point, fit lm(LTE ~ PC1) for the data across years. This means each lm(LTE ~ PC1) will have n = # years. The number of such fits will be # locations (e.g. random subsample of 1000). Then show a histogram of the PC1 coefficients (1 from each fit) across space (e.g. 1000 locations). This will answer how much variation is there across space in the relationship between treatment effect and PC1.
+```{r}
+tile_unique <- unique(data_df$tile_field_ID)
+num_tile <- length(tile_unique)
+num_col <- 5
+coef_report <- matrix(rep(0, num_tile*num_col), ncol = num_col)
+
+for (j in 1:num_tile){
+  
+  tile_ID <- tile_unique[j]
+  data_tmp <- data_df %>% filter(tile_field_ID == tile_ID)
+  coef_report[j, 1] = nrow(data_tmp)
+  coef_report[j, 2] = lm(ATE ~ PC.W1, data = data_tmp)$coefficients[2]
+  coef_report[j, 3] = lm(ATE ~ PC.U1, data = data_tmp)$coefficients[2]
+  coef_report[j, 4] = lm(ATE ~ PC.D1, data = data_tmp)$coefficients[2]
+
+}
+
+coef_report <- as.data.frame(coef_report)
+coef_report <- coef_report[!is.na(apply(coef_report, FUN = mean, MARGIN = 1)),]
+coef_report <- coef_report[coef_report[,1] > 3,]
+coef_report$V5 <- apply(coef_report[,2:4], FUN = sum, MARGIN = 1)
+```
+```{r}
+par(mfrow = c(2,2))
+main_name = c('Weather', 'Water Supply', 'Water Demand', 'Sum Effect')
+for (j in 1:4){
+  
+  hist(coef_report[,j+1], breaks = 40, main = main_name[j])
+  
+}
+
+```
+
+Q5: Plot ATE ~ mean(PC1), where ATE is the average treatment effect (across space) and mean(PC1) is the average PC1 (across) space, i.e. there is one point in this plot for each year.  Comparing this to the previous result answers the question of if the interannual relationship to PC1 matches the spatial relationship(s) to PC1? (aka is space-for-time substitution valid?) Repeat for a small number of covariates (PCs).
+
+```{r}
+data_tem <-  data.frame(year = 2008:2022,
+                          ATE_mean = rep(0, n_year),
+                          PC.W1_mean = rep(0, n_year),
+                          PC.U1_mean = rep(0, n_year),
+                          PC.D1_mean = rep(0, n_year))
+
+for (j in 1:n_year){
+  
+  data_tmp <- data_df %>% filter(year == (j + 2007))
+  data_tem$ATE_mean[j] <- mean(data_tmp$ATE)
+  data_tem$PC.W1_mean[j] <- mean(data_tmp$PC.W1)
+  data_tem$PC.U1_mean[j] <- mean(data_tmp$PC.U1)
+  data_tem$PC.D1_mean[j] <- mean(data_tmp$PC.D1)
+  
+}
+
+par(mfrow = c(1,3))
+for (j in 1:3){
+  plot(data_tem[,j+2], data_tem$ATE_mean, pch = 19, cex = .5, xlab = main_name[j])
+}
+```
+```{r}
+res_W <- lm(ATE_mean ~ PC.W1_mean, data = data_tem)
+res_S <- lm(ATE_mean ~ PC.U1_mean, data = data_tem)
+res_D <- lm(ATE_mean ~ PC.D1_mean, data = data_tem)
+
+print(res_W$coefficients)
+print(res_S$coefficients)
+print(res_D$coefficients)
+```
+
+As a follow up to #1, using the same subsampled data as #1 (i.e. subsampled LATE, separately for each year), create separate histograms in each year of the LATE for each level of the variable “prior2yrfunctional”. We are interested in six levels: 1) corn; 2) soybeans; 3) annual cereal; 4) annual legume; 5) annual broadleaf; and 6) ley. This will be a lot of plots (6 X #yrs). Please facet them so that the functional groups within a year are grouped together. This will help us understand whether any of the spatial variation is due to including different functional groups in year t-2 (we can’t look at functional groups in year t-1 because our treatment is defined by corn vs. soy in year t-2), and whether this changes over time.
+
+```{r}
+n_year <- length(unique(data_df$year))
+table(data_df$prior2yr_functional)
+crop_name <- c('corn', 'soybeans', 'annual_cereal', 'ley')
+
+pdf("./plots/histogram2.pdf", width = 7, height = 40)  
+par(mfrow = c(15, 4))
+for (j in 1:n_year){
+  
+  year_tmp <- j + 2007
+  
+  data_df_fyear <- data_df %>% filter(year == year_tmp)
+  
+  for (c_name in crop_name){
+    
+    data_df_prior2func <- data_df_fyear %>% 
+                          filter(prior2yr_functional == c_name)
+    
+    print(paste(year_tmp,c_name,sd(data_df_prior2func$ATE)))
+  
+    hist(data_df_prior2func$ATE, main = c_name, xlab = year_tmp)
+  }
+  
+}
+dev.off()
+```
+
+```{r}
+n_year <- length(unique(data_df$year))
+table(data_df$prior2yr_functional)
+crop_name <- c('corn', 'soybeans', 'annual_cereal', 'ley')
+
+pdf("./plots/histogram3.pdf", width = 15, height = 40)  
+par(mfrow = c(15, 8))
+for (j in 1:n_year){
+  
+  year_tmp <- j + 2007
+  
+  data_df_fyear <- data_df %>% filter(year == year_tmp)
+  
+  for (c_name in crop_name){
+    
+    data_df_prior2func <- data_df_fyear %>% 
+                          filter(prior2yr_functional == c_name)
+    
+    for (trt in 0:1){
+      
+      data_df_prior2 <- data_df_prior2func %>% filter(treatment == trt)
+      
+      hist(data_df_prior2$ATE, main = paste(trt,c_name), xlab = year_tmp)
+    }
+  
+  }
+  
+}
+dev.off()
+```
+
+
+
+
+
+
+
